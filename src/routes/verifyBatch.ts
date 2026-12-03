@@ -1,5 +1,6 @@
 import { Router, Request, Response } from 'express';
-import { runSmartVerify } from '../services/verifyUniversal';
+import { isTelebirrServerFailure, runSmartVerify } from '../services/verifyUniversal';
+import { refundTelebirrVerificationCredits, verificationCreditMetadata } from '../middleware/tierGate';
 import { prisma } from '../utils/prisma';
 import logger from '../utils/logger';
 import { getWorkspaceContext } from '../utils/workspaceContext';
@@ -30,6 +31,7 @@ router.post('/', async (req: Request<{}, {}, BatchBody>, res: Response): Promise
       success: false,
       error: 'Batch verification is not included in this plan.',
       upgrade: 'https://veritas.et/dashboard/billing',
+      ...verificationCreditMetadata(res),
     });
     return;
   }
@@ -37,7 +39,11 @@ router.post('/', async (req: Request<{}, {}, BatchBody>, res: Response): Promise
   const { references } = req.body;
 
   if (!Array.isArray(references) || references.length === 0) {
-    res.status(400).json({ success: false, error: 'references must be a non-empty array.' });
+    res.status(400).json({
+      success: false,
+      error: 'references must be a non-empty array.',
+      ...verificationCreditMetadata(res),
+    });
     return;
   }
 
@@ -45,6 +51,7 @@ router.post('/', async (req: Request<{}, {}, BatchBody>, res: Response): Promise
     res.status(400).json({
       success: false,
       error: `Batch size exceeds maximum of ${maxBatch} references.`,
+      ...verificationCreditMetadata(res),
     });
     return;
   }
@@ -63,9 +70,13 @@ router.post('/', async (req: Request<{}, {}, BatchBody>, res: Response): Promise
         suffix: item.suffix,
         phoneNumber: item.phoneNumber,
         apiKey: rawApiKey,
-      })
+      }, { acceptOwnedRejection: true })
     )
   );
+
+  await refundTelebirrVerificationCredits(res, settled.flatMap((outcome, index) =>
+    outcome.status === 'fulfilled' && isTelebirrServerFailure(outcome.value) ? [index] : []
+  ));
 
   // ── Build results and log each one to UsageLog ───────────────────────────────
   const results = settled.map((outcome, i) => {
@@ -78,6 +89,8 @@ router.post('/', async (req: Request<{}, {}, BatchBody>, res: Response): Promise
         success: r.success,
         reference: item.reference,
         provider: r.provider,
+        httpStatus: r.httpStatus,
+        ...verificationCreditMetadata(res, i),
         ...(r.success ? { data: r.data } : { error: r.error }),
       };
     } else {
@@ -87,6 +100,8 @@ router.post('/', async (req: Request<{}, {}, BatchBody>, res: Response): Promise
         success: false,
         reference: item.reference,
         error: outcome.reason instanceof Error ? outcome.reason.message : 'Unexpected error',
+        httpStatus: 500,
+        ...verificationCreditMetadata(res, i),
       };
     }
   });

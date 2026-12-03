@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 
 ---
 
+## [3.0.4] - 2026-12-03
+
+### 🐛 Fixed & improved
+
+- **Telebirr**: Handle payment reference rejections consistently across dedicated, universal and batch verification.
+- **Verification credits**: Refund temporary Telebirr verification failures, including individual items in a batch.
+- **Verification feedback**: Include confirmed credit outcomes and per-item batch statuses so the dashboard can explain what happened.
+
+---
+
 ## [3.0.3] - 2026-05-26
 
 ### 🚀 Added

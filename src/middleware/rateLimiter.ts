@@ -43,6 +43,7 @@ export const rateLimiter = async (req: Request, res: Response, next: NextFunctio
         success: false,
         error: 'Public verification limit reached. Create a workspace to keep verifying more references.',
         retryAfter,
+        creditOutcome: 'not_used',
       });
       return;
     }
@@ -87,6 +88,7 @@ export const rateLimiter = async (req: Request, res: Response, next: NextFunctio
       success: false,
       error: 'Rate limit exceeded.',
       retryAfter,
+      creditOutcome: 'not_used',
     });
     return;
   }

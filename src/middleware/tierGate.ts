@@ -12,6 +12,8 @@ import {
 } from '../config/plans';
 import { getBillingConfig, type BillingConfig } from '../config/billingConfig';
 import { isTrustedBillingPaymentVerification } from '../utils/trustedInternalOperation';
+import { selectsSmartTelebirr } from '../utils/smartVerifyReference';
+import logger from '../utils/logger';
 
 const APP_URL = process.env.VERITAS_APP_URL ?? 'https://veritas.et';
 
@@ -385,10 +387,28 @@ export const verifyImageGate = async (
   next();
 };
 
-const telebirrCreditRefunds = new WeakMap<Response, () => Promise<void>>();
+const telebirrCreditRefunds = new WeakMap<Response, (indices: readonly number[]) => Promise<void>>();
+type CreditOutcome = 'used' | 'not_used' | 'refunded';
+const verificationCredits = new WeakMap<Response, {
+  debited: number;
+  settlement: Map<number, 'pending' | 'refunded'>;
+}>();
 
-export function refundTelebirrVerificationCredit(res: Response): Promise<void> {
-  return telebirrCreditRefunds.get(res)?.() ?? Promise.resolve();
+export function verificationCreditMetadata(res: Response, index = 0): { creditOutcome?: CreditOutcome } {
+  const state = verificationCredits.get(res);
+  if (!state) return {};
+  const settlement = state.settlement.get(index);
+  if (settlement === 'pending') return {};
+  if (settlement === 'refunded') return { creditOutcome: 'refunded' };
+  return { creditOutcome: index < state.debited ? 'used' : 'not_used' };
+}
+
+export function refundTelebirrVerificationCredit(res: Response, index = 0): Promise<void> {
+  return refundTelebirrVerificationCredits(res, [index]);
+}
+
+export function refundTelebirrVerificationCredits(res: Response, indices: readonly number[]): Promise<void> {
+  return telebirrCreditRefunds.get(res)?.(indices) ?? Promise.resolve();
 }
 
 export const verifyQuotaGate = async (
@@ -396,6 +416,13 @@ export const verifyQuotaGate = async (
   res: Response,
   next: NextFunction,
 ): Promise<void> => {
+  const route = req.baseUrl.toLowerCase();
+  const isVerificationPost = req.method === 'POST' && req.path === '/';
+  const creditState = isVerificationPost && ['/verify-telebirr', '/verify', '/verify-batch'].includes(route)
+    ? { debited: 0, settlement: new Map<number, 'pending' | 'refunded'>() }
+    : undefined;
+  if (creditState) verificationCredits.set(res, creditState);
+
   if (isTrustedBillingPaymentVerification(req)) {
     next();
     return;
@@ -404,8 +431,7 @@ export const verifyQuotaGate = async (
   const context = getWorkspaceContext(req);
   if (!context) { next(); return; }
 
-  const isTelebirr = req.baseUrl.toLowerCase() === '/verify-telebirr';
-  if (isTelebirr && (req.method !== 'POST' || req.path !== '/')) {
+  if (route === '/verify-telebirr' && !isVerificationPost) {
     next();
     return;
   }
@@ -428,6 +454,7 @@ export const verifyQuotaGate = async (
       res.status(400).json({
         success: false,
         error: `Batch size exceeds maximum of ${maxReferences} references.`,
+        ...verificationCreditMetadata(res),
       });
       return;
     }
@@ -443,6 +470,7 @@ export const verifyQuotaGate = async (
       success: false,
       error: `Monthly verification quota reached. ${account.verificationCredits} verification${account.verificationCredits === 1 ? '' : 's'} left.`,
       upgrade: `${APP_URL}/dashboard/billing`,
+      ...verificationCreditMetadata(res),
     });
     return;
   }
@@ -457,8 +485,20 @@ export const verifyQuotaGate = async (
     },
   };
 
+  const refundableItems = new Set<number>();
+  if (isVerificationPost) {
+    if (route === '/verify-telebirr' || (route === '/verify' && selectsSmartTelebirr(req.body))) {
+      refundableItems.add(0);
+    } else if (route === '/verify-batch' && Array.isArray(req.body?.references)) {
+      const references: unknown[] = req.body.references;
+      references.slice(0, units).forEach((item, index) => {
+        if (selectsSmartTelebirr(item)) refundableItems.add(index);
+      });
+    }
+  }
+
   let reserved: boolean;
-  if (isTelebirr) {
+  if (refundableItems.size > 0) {
     // Read the debited period while the update still holds the workspace row lock.
     const reservation = await prisma.$transaction(async tx => {
       const result = await tx.workspace.updateMany(debit);
@@ -471,17 +511,32 @@ export const verifyQuotaGate = async (
     reserved = reservation !== null;
 
     if (reservation) {
-      let refund: Promise<void> | undefined;
-      telebirrCreditRefunds.set(res, () => refund ??= Promise.resolve().then(async () => {
-        // A reset replaces the old balance, so a refund must never credit the new period.
-        await prisma.workspace.updateMany({
-          where: {
-            id: account.creditHolderId,
-            verificationCreditsResetAt: reservation.verificationCreditsResetAt,
-          },
-          data: { verificationCredits: { increment: units } },
-        });
-      }));
+      const refunds = new Map<number, Promise<void>>();
+      telebirrCreditRefunds.set(res, indices => {
+        const eligible = [...new Set(indices)].filter(index => refundableItems.has(index));
+        const unsettled = eligible.filter(index => !refunds.has(index));
+        if (unsettled.length > 0) {
+          for (const index of unsettled) creditState?.settlement.set(index, 'pending');
+          const refund = Promise.resolve().then(async () => {
+            // A reset replaces the old balance, so a refund must never credit the new period.
+            const result = await prisma.workspace.updateMany({
+              where: {
+                id: account.creditHolderId,
+                verificationCreditsResetAt: reservation.verificationCreditsResetAt,
+              },
+              data: { verificationCredits: { increment: unsettled.length } },
+            });
+            if (result.count === 1) {
+              for (const index of unsettled) creditState?.settlement.set(index, 'refunded');
+            }
+          }).catch(error => {
+            logger.error('Could not refund Telebirr verification credits.', error);
+          });
+          for (const index of unsettled) refunds.set(index, refund);
+        }
+        const pending = [...new Set(eligible.map(index => refunds.get(index)!))];
+        return pending.length === 1 ? pending[0] : Promise.all(pending).then(() => {});
+      });
     }
   } else {
     reserved = (await prisma.workspace.updateMany(debit)).count > 0;
@@ -492,9 +547,11 @@ export const verifyQuotaGate = async (
       success: false,
       error: 'Monthly verification quota reached.',
       upgrade: `${APP_URL}/dashboard/billing`,
+      ...verificationCreditMetadata(res),
     });
     return;
   }
 
+  if (creditState) creditState.debited = units;
   next();
 };

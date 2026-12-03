@@ -101,7 +101,7 @@ test('valid receipt beats a rejection or an inconsistent marker', async t => {
     });
 });
 
-test('only the dedicated route can opt into a marker from the owned HTTPS endpoint', async t => {
+test('only opted-in verification callers can trust a marker from the owned HTTPS endpoint', async t => {
     const cases = [
         { name: 'community', first: { body: rejection, untrusted: true } },
         { name: 'redirect', first: { body: rejection, redirectedTo: 'https://elsewhere.example.test/verify.php?reference=synthetic' } },
@@ -126,8 +126,12 @@ test('metered Telebirr requests reserve and settle one credit without duplicate 
     let resetAt = new Date('2030-01-01');
     let debits = 0;
     let refunds = 0;
+    let refundWrites = 0;
+    let failRefund = false;
+    let refundReservations = 0;
     let verifyCalls = 0;
     const responses = new Map<string, Response>();
+    let batchResponse: Response | undefined;
     let startTwo!: () => void;
     const bothStarted = new Promise<void>(resolve => { startTwo = resolve; });
     let unblockLookups!: () => void;
@@ -142,17 +146,18 @@ test('metered Telebirr requests reserve and settle one credit without duplicate 
             assert.equal(where.id, 'test-workspace');
             const { decrement, increment } = data.verificationCredits;
             if (decrement !== undefined) {
-                assert.equal(decrement, 1);
-                assert.equal(where.verificationCredits?.gte, 1);
+                assert.equal(where.verificationCredits?.gte, decrement);
                 if (balance < decrement) return { count: 0 };
                 balance -= decrement;
-                debits++;
+                debits += decrement;
             }
             if (increment !== undefined) {
-                assert.equal(increment, 1);
+                if (failRefund) throw new Error('Test refund write failed');
+                assert.ok(increment >= 1);
                 if (where.verificationCreditsResetAt?.getTime() !== resetAt.getTime()) return { count: 0 };
                 balance += increment;
-                refunds++;
+                refunds += increment;
+                refundWrites++;
             }
             return { count: 1 };
         },
@@ -162,19 +167,42 @@ test('metered Telebirr requests reserve and settle one credit without duplicate 
     // Seed the application's Prisma singleton before importing the route and gate.
     global.prisma = {
         $on() {},
-        $transaction: async (work: (tx: { workspace: typeof workspace }) => unknown) =>
-            work({ workspace }),
+        $transaction: async (work: (tx: { workspace: typeof workspace }) => unknown) => {
+            refundReservations++;
+            return work({ workspace });
+        },
         workspace,
+        planPricingConfig: { findUnique: async () => ({ freeBatchMaxReferences: 5, businessBatchMaxReferences: 5 }) },
     } as unknown as typeof global.prisma;
     t.after(() => { global.prisma = previousClient; });
     const { refundTelebirrVerificationCredit, verifyQuotaGate } = await import('../middleware/tierGate');
     const { createVerifyTelebirrRouter } = await import('../routes/verifyTelebirrRoute');
+    const { default: universalRouter } = await import('../routes/verifyUniversalRoute');
+    const { default: batchRouter } = await import('../routes/verifyBatch');
     mockRelays(t, 'billing-rejection', { body: rejection }, 'failure');
+    const telebirr = await import('../services/verifyTelebirr');
+    const verifyRealTelebirr = telebirr.verifyTelebirr;
+    t.mock.method(telebirr, 'verifyTelebirr', async (reference: string, options?: { acceptOwnedRejection?: boolean }) => {
+        if (reference === 'GOODREF001') return receipt;
+        if (reference === 'FAILREF001') throw new TelebirrVerificationError('Relay unavailable', undefined, 'transport');
+        if (reference === 'BROKEN0001') throw new Error('Unexpected Telebirr failure');
+        if (reference === 'ROLLOVER01') {
+            resetAt = new Date('2030-03-01');
+            balance = 10;
+            throw new TelebirrVerificationError('Relay unavailable', undefined, 'transport');
+        }
+        return verifyRealTelebirr(reference, options);
+    });
+    const cbeBirr = await import('../services/verifyCBEBirr');
+    t.mock.method(cbeBirr, 'verifyCBEBirr', async () => ({
+        success: false as const, error: 'CBE Birr unavailable', statusCode: 503,
+    }));
 
     const app = express();
     app.use(express.json());
     function setTestContext(req: Request, res: Response, next: NextFunction): void {
         const reference = req.body?.reference;
+        if (req.baseUrl === '/verify-batch') batchResponse = res;
         if (typeof reference === 'string') responses.set(reference, res);
         if (reference === 'unmetered') {
             next();
@@ -197,7 +225,9 @@ test('metered Telebirr requests reserve and settle one credit without duplicate 
         });
         next();
     }
-    app.use(['/verify', '/verify-batch', '/verify-cbe'], setTestContext, verifyQuotaGate, async (_req, res) => {
+    app.use('/verify', setTestContext, verifyQuotaGate, universalRouter);
+    app.use('/verify-batch', setTestContext, verifyQuotaGate, batchRouter);
+    app.use('/verify-cbe', setTestContext, verifyQuotaGate, async (_req, res) => {
         await refundTelebirrVerificationCredit(res);
         res.sendStatus(502);
     });
@@ -235,33 +265,39 @@ test('metered Telebirr requests reserve and settle one credit without duplicate 
             server.once('error', reject);
         });
         const { port } = server.address() as AddressInfo;
-        async function request(reference: unknown, path = '/verify-telebirr') {
+        async function request(
+            reference: unknown,
+            path = '/verify-telebirr',
+            body: Record<string, unknown> = { reference },
+        ) {
             const response = await fetch(`http://127.0.0.1:${port}${path}`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ reference, references: [{ reference }] }),
+                body: JSON.stringify(body),
             });
-            const body = response.headers.get('Content-Type')?.includes('application/json')
+            const result = response.headers.get('Content-Type')?.includes('application/json')
                 ? await response.json()
                 : await response.text();
-            return { status: response.status, body };
+            return { status: response.status, body: result };
         }
         async function post(reference: unknown, path?: string): Promise<number> {
             return (await request(reference, path)).status;
         }
 
         assert.equal(await post('   '), 400);
-        assert.equal(await post(123), 400);
+        assert.deepEqual(await request(123), {
+            status: 400, body: { success: false, error: 'Missing reference.', creditOutcome: 'not_used' },
+        });
         assert.equal(await post(undefined), 400);
         assert.equal(await post('verified', '/verify-telebirr/unknown'), 404);
         assert.equal(verifyCalls, 0);
         assert.equal(debits, 0);
 
-        assert.deepEqual(await request('verified'), { status: 200, body: { success: true, data: receipt } });
+        assert.deepEqual(await request('verified'), { status: 200, body: { success: true, data: receipt, creditOutcome: 'used' } });
         assert.equal(balance, 1);
         assert.deepEqual(await request('no-receipt'), {
             status: 404,
-            body: { success: false, error: 'Receipt not found or could not be processed.' },
+            body: { success: false, error: 'Receipt not found or could not be processed.', creditOutcome: 'used' },
         });
         assert.equal(balance, 0);
         assert.equal(await post('verified'), 402);
@@ -269,7 +305,7 @@ test('metered Telebirr requests reserve and settle one credit without duplicate 
         for (const reference of ['unlimited', 'unmetered', 'trusted-billing']) {
             assert.deepEqual(await request(reference), {
                 status: 502,
-                body: { success: false, error: 'Relay unavailable', details: 'Transport failure' },
+                body: { success: false, error: 'Relay unavailable', details: 'Transport failure', creditOutcome: 'not_used' },
             });
         }
         assert.equal(refunds, 0);
@@ -277,7 +313,9 @@ test('metered Telebirr requests reserve and settle one credit without duplicate 
         assert.equal(balance, 0);
 
         balance = 2;
-        assert.equal(await post('duplicate'), 502);
+        const duplicate = await request('duplicate');
+        assert.equal(duplicate.status, 502);
+        assert.equal(duplicate.body.creditOutcome, 'refunded');
         assert.equal(refunds, 1);
         assert.equal(balance, 2);
         assert.equal(await post('unexpected', '/VERIFY-TELEBIRR'), 500);
@@ -297,18 +335,83 @@ test('metered Telebirr requests reserve and settle one credit without duplicate 
         assert.equal(balance, 10);
         assert.equal(refunds, 4);
 
-        for (const path of ['/verify', '/verify-batch', '/verify-cbe']) {
-            assert.equal(await post('other-provider', path), 502);
-        }
-        assert.equal(balance, 7);
+        assert.equal(await post('other-provider', '/verify-cbe'), 502);
+        assert.equal(balance, 9);
         assert.equal(refunds, 4);
 
         assert.deepEqual(await request('owned-rejection'), {
             status: 404,
-            body: { success: false, error: 'Receipt not found or could not be processed.' },
+            body: { success: false, error: 'Receipt not found or could not be processed.', creditOutcome: 'used' },
         });
-        assert.equal(balance, 6);
+        assert.equal(balance, 8);
         assert.equal(refunds, 4);
+
+        assert.deepEqual(await request('GOODREF001', '/verify'), {
+            status: 200,
+            body: { success: true, data: receipt, creditOutcome: 'used' },
+        });
+        assert.equal(balance, 7);
+        assert.equal(await post('MISSREF001', '/verify'), 404);
+        assert.equal(balance, 6);
+        const upstreamFailure = await request('FAILREF001', '/verify');
+        assert.equal(upstreamFailure.status, 502);
+        assert.equal(upstreamFailure.body.creditOutcome, 'refunded');
+        assert.equal(balance, 6);
+        assert.equal(await post('BROKEN0001', '/verify'), 500);
+        assert.equal(balance, 6);
+        assert.equal(refunds, 6);
+
+        const cbeBirrItem = { reference: 'CBEFAL0001', phoneNumber: '251911111111' };
+        const beforeOtherProvider = refundReservations;
+        assert.equal((await request(undefined, '/verify', cbeBirrItem)).status, 503);
+        assert.equal(balance, 5);
+        assert.equal(refundReservations, beforeOtherProvider);
+        assert.equal(refunds, 6);
+
+        balance = 10;
+        const beforeBatchRefundWrites = refundWrites;
+        const mixed = await request(undefined, '/verify-batch', {
+            references: [
+                { reference: 'GOODREF001' },
+                { reference: 'MISSREF001' },
+                { reference: 'FAILREF001' },
+                { reference: 'FAILREF001' },
+                cbeBirrItem,
+            ],
+        });
+        assert.equal(mixed.status, 200);
+        assert.equal(mixed.body.succeeded, 1);
+        assert.deepEqual(mixed.body.results.map((item: { httpStatus: number; creditOutcome?: string }) =>
+            [item.httpStatus, item.creditOutcome]), [
+            [200, 'used'], [404, 'used'], [502, 'refunded'], [502, 'refunded'], [503, 'used'],
+        ]);
+        assert.deepEqual(mixed.body.results.map((item: { provider: string; error?: string }) => [item.provider, item.error]), [
+            ['TELEBIRR', undefined],
+            ['TELEBIRR', 'Receipt not found or could not be processed.'],
+            ['TELEBIRR', 'Relay unavailable'],
+            ['TELEBIRR', 'Relay unavailable'],
+            ['CBE_BIRR', 'CBE Birr unavailable'],
+        ]);
+        assert.equal(balance, 7);
+        assert.equal(refunds, 8);
+        assert.equal(refundWrites, beforeBatchRefundWrites + 1);
+        assert.ok(batchResponse);
+        await Promise.all([2, 2, 3, 4, 5].map(index => refundTelebirrVerificationCredit(batchResponse!, index)));
+        assert.equal(balance, 7);
+        assert.equal(refunds, 8);
+
+        const rollover = await request(undefined, '/verify-batch', { references: [{ reference: 'ROLLOVER01' }] });
+        assert.equal(rollover.status, 200);
+        assert.equal(rollover.body.results[0].success, false);
+        assert.equal(rollover.body.results[0].creditOutcome, undefined);
+        assert.equal(balance, 10);
+        assert.equal(refunds, 8);
+
+        failRefund = true;
+        const unsettled = await request('FAILREF001', '/verify');
+        assert.equal(unsettled.status, 502);
+        assert.equal(unsettled.body.creditOutcome, undefined);
+        assert.equal(balance, 9);
     } finally {
         unblockLookups();
         server.closeAllConnections();

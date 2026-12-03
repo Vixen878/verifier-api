@@ -16,6 +16,7 @@ import { verifyAbyssinia } from './verifyAbyssinia';
 import { verifyCBEBirr } from './verifyCBEBirr';
 import logger from '../utils/logger';
 import { extractLegacyCbeUrlData, isNewCbeReference } from '../utils/cbeReference';
+import { isTenCharacterReference, selectsSmartTelebirr } from '../utils/smartVerifyReference';
 
 export interface SmartVerifyInput {
   reference: string;
@@ -68,12 +69,20 @@ function toFailedProviderResult(
   };
 }
 
-export async function runSmartVerify(input: SmartVerifyInput): Promise<SmartVerifyResult> {
+export function isTelebirrServerFailure(result: SmartVerifyResult): boolean {
+  return !result.success && result.provider === 'TELEBIRR' && result.httpStatus >= 500 && result.httpStatus < 600;
+}
+
+export async function runSmartVerify(
+  input: SmartVerifyInput,
+  { acceptOwnedRejection = false }: { acceptOwnedRejection?: boolean } = {},
+): Promise<SmartVerifyResult> {
   const { suffix, phoneNumber } = input;
   const trimmedRef = input.reference.trim();
   const len = trimmedRef.length;
   const isNewCBE = isNewCbeReference(trimmedRef);
   const legacyCbeLink = extractLegacyCbeUrlData(trimmedRef);
+  let attemptedTelebirr = false;
 
   // ── Basic length check ──────────────────────────────────────────────────────
   if (!isNewCBE && !legacyCbeLink && len !== 10 && len !== 12 && len !== 16) {
@@ -172,9 +181,23 @@ export async function runSmartVerify(input: SmartVerifyInput): Promise<SmartVeri
       return { success: true, data: result, httpStatus: 200, provider: 'CBE' };
     }
 
-    // ── CBE Birr & Telebirr (10 alphanumeric chars) ───────────────────────────
+    if (selectsSmartTelebirr(input)) {
+      attemptedTelebirr = true;
+      const result = await verifyTelebirr(trimmedRef, { acceptOwnedRejection });
+      if (!result) {
+        return {
+          success: false,
+          error: 'Receipt not found or could not be processed.',
+          httpStatus: 404,
+          provider: 'TELEBIRR',
+        };
+      }
+      return { success: true, data: result, httpStatus: 200, provider: 'TELEBIRR' };
+    }
+
+    // ── CBE Birr and invalid 10-character requests ────────────────────────────
     if (len === 10) {
-      if (!/^[A-Za-z0-9]{10}$/.test(trimmedRef)) {
+      if (!isTenCharacterReference(trimmedRef)) {
         return {
           success: false,
           error: '10-character reference must be alphanumeric.',
@@ -203,18 +226,6 @@ export async function runSmartVerify(input: SmartVerifyInput): Promise<SmartVeri
         const failure = toFailedProviderResult('CBE_BIRR', result);
         if (failure) return failure;
         return { success: true, data: result, httpStatus: 200, provider: 'CBE_BIRR' };
-      } else {
-        // Telebirr
-        const result = await verifyTelebirr(trimmedRef);
-        if (!result) {
-          return {
-            success: false,
-            error: 'Receipt not found or could not be processed.',
-            httpStatus: 404,
-            provider: 'TELEBIRR',
-          };
-        }
-        return { success: true, data: result, httpStatus: 200, provider: 'TELEBIRR' };
       }
     }
 
@@ -225,7 +236,7 @@ export async function runSmartVerify(input: SmartVerifyInput): Promise<SmartVeri
     };
   } catch (err: any) {
     logger.error('💥 runSmartVerify failed:', err);
-    if (err.name === 'TelebirrVerificationError') {
+    if (err?.name === 'TelebirrVerificationError') {
       return {
         success: false,
         error: err.message,
@@ -238,6 +249,7 @@ export async function runSmartVerify(input: SmartVerifyInput): Promise<SmartVeri
       success: false,
       error: err instanceof Error ? err.message : 'Unknown error during verification.',
       httpStatus: 500,
+      ...(attemptedTelebirr && acceptOwnedRejection ? { provider: 'TELEBIRR' as const } : {}),
     };
   }
 }
