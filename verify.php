@@ -23,6 +23,8 @@ if (!$reference) {
 
 $url = "https://transactioninfo.ethiotelecom.et/receipt/" . urlencode($reference);
 
+require_once __DIR__ . '/telebirrReceiptOutcome.php';
+
 function fetchReceipt($url) {
     $ch = curl_init();
     curl_setopt($ch, CURLOPT_URL, $url);
@@ -42,29 +44,37 @@ function fetchReceipt($url) {
     $error_msg = curl_error($ch);
 
     if ($error_no === 0) {
+        $status = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        $effectiveUrl = curl_getinfo($ch, CURLINFO_EFFECTIVE_URL);
+        $contentType = curl_getinfo($ch, CURLINFO_CONTENT_TYPE);
         curl_close($ch);
-        return ['success' => true, 'html' => $response];
-    }
-
-    // Group specific cURL errors
-    $is_ssl_error = in_array($error_no, [35, 51, 58, 59, 60, 64, 66, 77, 82, 83]); // SSL related errors
-    $is_connection_error = in_array($error_no, [6, 7, 28]); // 6: COULDNT_RESOLVE_HOST, 7: COULDNT_CONNECT, 28: OPERATION_TIMEDOUT
-
-    curl_close($ch);
-
-    if ($is_ssl_error) {
         return [
-            'success' => false,
-            'error' => "SSL Certificate issue from Ethiotelecom.",
-            'details' => $error_msg
+            'success' => true,
+            'html' => $response,
+            'status' => (int) $status,
+            'effective_url' => (string) $effectiveUrl,
+            'content_type' => (string) $contentType
         ];
     }
 
-    if ($is_connection_error) {
+    $outcome = telebirrCurlFailureOutcome($error_no);
+    curl_close($ch);
+
+    if ($outcome === 'upstream_tls_error') {
+        return [
+            'success' => false,
+            'error' => "SSL Certificate issue from Ethiotelecom.",
+            'details' => $error_msg,
+            'receipt_outcome' => $outcome
+        ];
+    }
+
+    if ($outcome === 'upstream_connection_error' || $outcome === 'upstream_timeout') {
         return [
             'success' => false,
             'error' => "Ethiotelecom is unreachable. The proxy might be blocked or Ethiotelecom is experiencing hosting issues.",
-            'details' => $error_msg
+            'details' => $error_msg,
+            'receipt_outcome' => $outcome
         ];
     }
 
@@ -72,7 +82,8 @@ function fetchReceipt($url) {
     return [
         'success' => false,
         'error' => "Failed to fetch receipt from Ethiotelecom.",
-        'details' => $error_msg
+        'details' => $error_msg,
+        'receipt_outcome' => $outcome
     ];
 }
 
@@ -82,7 +93,8 @@ if (!$fetchResult['success']) {
     echo json_encode([
         "success" => false,
         "error" => $fetchResult['error'],
-        "details" => $fetchResult['details']
+        "details" => $fetchResult['details'],
+        "receipt_outcome" => $fetchResult['receipt_outcome']
     ]);
     exit;
 }
@@ -91,7 +103,8 @@ $html = $fetchResult['html'];
 if (empty($html) || strlen($html) < 100) {
     echo json_encode([
         "success" => false,
-        "error" => "Failed to fetch receipt or empty response."
+        "error" => "Failed to fetch receipt or empty response.",
+        "receipt_outcome" => telebirrHttpReceiptOutcome($fetchResult, $url, null)
     ]);
     exit;
 }
@@ -258,6 +271,11 @@ $response = [
         "totalPaidAmount" => extractWithRegex($html, ["ጠቅላላ የተከፈለ/Total Paid Amount", "Total Paid Amount"]) ?: getNextCellText($xpath, ["ጠቅላላ የተከፈለ/Total Paid Amount", "Total Paid Amount"])
     ]
 ];
+
+$outcome = telebirrHttpReceiptOutcome($fetchResult, $url, $xpath, $response['data']);
+if ($outcome !== null) {
+    $response['receipt_outcome'] = $outcome;
+}
 
 echo json_encode($response, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT);
 ?>

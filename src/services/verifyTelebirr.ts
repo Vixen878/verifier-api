@@ -367,12 +367,12 @@ async function fetchFromPrimarySource(reference: string, baseUrl: string): Promi
 
 export class TelebirrVerificationError extends Error {
     public details?: string;
-    public kind: 'transport' | 'domain' | 'cancelled';
+    public kind: 'transport' | 'domain' | 'cancelled' | 'upstream_rejected';
 
     constructor(
         message: string,
         details?: string,
-        kind: 'transport' | 'domain' | 'cancelled' = 'domain'
+        kind: TelebirrVerificationError['kind'] = 'domain'
     ) {
         super(message);
         this.name = 'TelebirrVerificationError';
@@ -392,6 +392,19 @@ interface ProxyFetchOptions {
     timeoutMs?: number;
     signal?: AbortSignal;
     relayLabel?: string;
+    trustUpstreamRejection?: boolean;
+}
+
+function isDirectHttpsRelayResponse(requestUrl: string, responseUrl: unknown): boolean {
+    if (typeof responseUrl !== 'string') return false;
+    try {
+        const requested = new URL(requestUrl);
+        return requested.protocol === 'https:' &&
+            !requested.username && !requested.password && !requested.hash &&
+            new URL(responseUrl).href === requested.href;
+    } catch {
+        return false;
+    }
 }
 
 async function fetchFromProxySource(
@@ -427,6 +440,21 @@ async function fetchFromProxySource(
                 logger.warn("Proxy response is not valid JSON, attempting to scrape as HTML");
                 return scrapeTelebirrReceipt(response.data);
             }
+        }
+
+        if (
+            options.trustUpstreamRejection &&
+            data?.receipt_outcome === 'upstream_rejected' &&
+            response.status >= 200 && response.status < 300 &&
+            isDirectHttpsRelayResponse(url, response.request?.res?.responseUrl)
+        ) {
+            const receipt = parseTelebirrJson(data);
+            if (receipt && isValidReceipt(receipt)) return receipt;
+            throw new TelebirrVerificationError(
+                'The owned relay recognized a Telebirr rejection.',
+                undefined,
+                'upstream_rejected'
+            );
         }
 
         if (data && data.success === false && data.error) {
@@ -686,7 +714,8 @@ function orderedAvailableProxies(
 async function verifyWithTelebirrProxyPool(
     reference: string,
     descriptors: TelebirrProxyDescriptor[],
-    env: NodeJS.ProcessEnv
+    env: NodeJS.ProcessEnv,
+    ownedRejectionRelayUrl?: string
 ): Promise<TelebirrReceipt | null> {
     const proxyTimeoutMs = positiveInteger(
         env.TELEBIRR_PROXY_TIMEOUT_MS,
@@ -721,6 +750,7 @@ async function verifyWithTelebirrProxyPool(
     const inFlight: TelebirrProxyInFlight[] = [];
     let lastTransportError: TelebirrVerificationError | null = null;
     let sawDomainFailure = false;
+    let sawUpstreamRejection = false;
     let deadlineTimer: NodeJS.Timeout | undefined;
     const deadlinePromise = new Promise<TelebirrProxyPoolEvent>(resolve => {
         deadlineTimer = setTimeout(
@@ -754,7 +784,8 @@ async function verifyWithTelebirrProxyPool(
                         proxyKey,
                         timeoutMs,
                         signal: controller.signal,
-                        relayLabel: descriptor.label
+                        relayLabel: descriptor.label,
+                        trustUpstreamRejection: descriptor.url === ownedRejectionRelayUrl
                     }
                 );
                 return {
@@ -834,6 +865,7 @@ async function verifyWithTelebirrProxyPool(
                     attempt.controller.abort();
                 }
                 logger.warn('Telebirr relay pool reached its total deadline.');
+                if (sawUpstreamRejection) return null;
                 throw new TelebirrVerificationError(
                     'Telebirr relays did not respond before the verification deadline.',
                     undefined,
@@ -874,12 +906,14 @@ async function verifyWithTelebirrProxyPool(
                 lastTransportError = event.error;
             } else if (event.failureKind === 'domain') {
                 sawDomainFailure = true;
+            } else if (event.failureKind === 'upstream_rejected') {
+                sawUpstreamRejection = true;
             }
 
             startNextCandidate();
         }
 
-        if (lastTransportError && !sawDomainFailure) {
+        if (lastTransportError && !sawDomainFailure && !sawUpstreamRejection) {
             throw lastTransportError;
         }
         return null;
@@ -938,7 +972,10 @@ export async function probeTelebirrProxyPool(
     };
 }
 
-export async function verifyTelebirr(reference: string): Promise<TelebirrReceipt | null> {
+export async function verifyTelebirr(
+    reference: string,
+    { acceptOwnedRejection = false }: { acceptOwnedRejection?: boolean } = {}
+): Promise<TelebirrReceipt | null> {
     const primaryUrl = "https://transactioninfo.ethiotelecom.et/receipt/";
     const proxyDescriptors = getTelebirrProxyDescriptors(process.env);
     const skipPrimary = process.env.SKIP_PRIMARY_VERIFICATION === "true";
@@ -964,7 +1001,10 @@ export async function verifyTelebirr(reference: string): Promise<TelebirrReceipt
         const fallbackResult = await verifyWithTelebirrProxyPool(
             reference,
             proxyDescriptors,
-            process.env
+            process.env,
+            acceptOwnedRejection
+                ? process.env.TELEBIRR_OWNED_REJECTION_RELAY_URL?.trim()
+                : undefined
         );
         if (fallbackResult) {
             return fallbackResult;

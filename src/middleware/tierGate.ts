@@ -385,6 +385,12 @@ export const verifyImageGate = async (
   next();
 };
 
+const telebirrCreditRefunds = new WeakMap<Response, () => Promise<void>>();
+
+export function refundTelebirrVerificationCredit(res: Response): Promise<void> {
+  return telebirrCreditRefunds.get(res)?.() ?? Promise.resolve();
+}
+
 export const verifyQuotaGate = async (
   req: Request,
   res: Response,
@@ -397,6 +403,12 @@ export const verifyQuotaGate = async (
 
   const context = getWorkspaceContext(req);
   if (!context) { next(); return; }
+
+  const isTelebirr = req.baseUrl.toLowerCase() === '/verify-telebirr';
+  if (isTelebirr && (req.method !== 'POST' || req.path !== '/')) {
+    next();
+    return;
+  }
 
   const units = getVerificationUnits(req);
   if (!units || units <= 0) {
@@ -435,7 +447,7 @@ export const verifyQuotaGate = async (
     return;
   }
 
-  const updated = await prisma.workspace.updateMany({
+  const debit = {
     where: {
       id: account.creditHolderId,
       verificationCredits: { gte: units },
@@ -443,9 +455,39 @@ export const verifyQuotaGate = async (
     data: {
       verificationCredits: { decrement: units },
     },
-  });
+  };
 
-  if (updated.count === 0) {
+  let reserved: boolean;
+  if (isTelebirr) {
+    // Read the debited period while the update still holds the workspace row lock.
+    const reservation = await prisma.$transaction(async tx => {
+      const result = await tx.workspace.updateMany(debit);
+      if (result.count === 0) return null;
+      return tx.workspace.findUniqueOrThrow({
+        where: { id: account.creditHolderId },
+        select: { verificationCreditsResetAt: true },
+      });
+    });
+    reserved = reservation !== null;
+
+    if (reservation) {
+      let refund: Promise<void> | undefined;
+      telebirrCreditRefunds.set(res, () => refund ??= Promise.resolve().then(async () => {
+        // A reset replaces the old balance, so a refund must never credit the new period.
+        await prisma.workspace.updateMany({
+          where: {
+            id: account.creditHolderId,
+            verificationCreditsResetAt: reservation.verificationCreditsResetAt,
+          },
+          data: { verificationCredits: { increment: units } },
+        });
+      }));
+    }
+  } else {
+    reserved = (await prisma.workspace.updateMany(debit)).count > 0;
+  }
+
+  if (!reserved) {
     res.status(402).json({
       success: false,
       error: 'Monthly verification quota reached.',

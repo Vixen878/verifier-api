@@ -1,49 +1,60 @@
 import { Router, Request, Response } from 'express';
-import { verifyTelebirr } from '../services/verifyTelebirr';
+import { verifyTelebirr, type TelebirrVerificationError } from '../services/verifyTelebirr';
+import { refundTelebirrVerificationCredit } from '../middleware/tierGate';
 import logger from '../utils/logger';
 
-const router = Router();
-
-interface VerifyTelebirrRequestBody {
-    reference: string;
+async function refundFailedVerification(res: Response): Promise<void> {
+    try {
+        await refundTelebirrVerificationCredit(res);
+    } catch (error) {
+        logger.error('Could not refund the Telebirr verification credit.', error);
+    }
 }
 
-router.post<{}, {}, VerifyTelebirrRequestBody>(
-    '/',
-    async (req: Request<{}, {}, VerifyTelebirrRequestBody>, res: Response): Promise<void> => {
-        const { reference } = req.body;
+export function createVerifyTelebirrRouter(
+    verify = (reference: string) => verifyTelebirr(reference, { acceptOwnedRejection: true })
+): Router {
+    const router = Router();
 
-        if (!reference) {
+    router.post('/', async (req: Request, res: Response, next): Promise<void> => {
+        const reference: unknown = req.body?.reference;
+        if (typeof reference !== 'string' || !reference.trim()) {
             res.status(400).json({ success: false, error: 'Missing reference.' });
             return;
         }
 
         try {
-            const result = await verifyTelebirr(reference);
-            if (!result) {
+            const receipt = await verify(reference);
+            if (!receipt) {
                 res.status(404).json({ success: false, error: 'Receipt not found or could not be processed.' });
                 return;
             }
-            res.json({ success: true, data: result });
-        } catch (err: any) {
-            logger.error('Telebirr verification error:', err);
-
-            if (err.name === 'TelebirrVerificationError') {
+            res.json({ success: true, data: receipt });
+        } catch (error) {
+            logger.error('Telebirr verification error:', error);
+            if (res.headersSent) {
+                next(error);
+                return;
+            }
+            await refundFailedVerification(res);
+            if (error instanceof Error && error.name === 'TelebirrVerificationError') {
                 res.status(502).json({
                     success: false,
-                    error: err.message,
-                    details: err.details
+                    error: error.message,
+                    details: (error as TelebirrVerificationError).details,
                 });
                 return;
             }
 
-            res.status(500).json({ 
-                success: false, 
+            res.status(500).json({
+                success: false,
                 error: 'Server error verifying Telebirr receipt.',
-                message: err instanceof Error ? err.message : 'Unknown error'
+                message: error instanceof Error ? error.message : 'Unknown error',
             });
         }
-    }
-);
+    });
 
-export default router;
+    return router;
+}
+
+export default createVerifyTelebirrRouter();
