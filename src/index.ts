@@ -74,10 +74,8 @@ async function initializeRuntime(): Promise<void> {
 }
 
 app.use(cors());
-app.use(express.json());
-
-// Add request logging middleware
 app.use(requestLogger);
+app.use(express.json());
 
 // Register admin routes BEFORE API key authentication
 app.use('/admin', adminRouter);
@@ -118,7 +116,6 @@ app.use('/verify-mpesa', verifyQuotaGate);
 // Error handling for JSON parsing - properly typed as an error handler
 const jsonErrorHandler: ErrorRequestHandler = async (err, req, res, next): Promise<void> => {
     if (err instanceof SyntaxError && 'body' in err) {
-        logger.error('JSON parsing error:', err);
         res.status(400).json({ success: false, error: 'Invalid JSON in request body' });
         return;
     }
@@ -240,7 +237,7 @@ app.get('/', (req: Request, res: Response) => {
 
 // Global error handler
 app.use((err: Error, req: Request, res: Response, next: NextFunction) => {
-    logger.error('Unhandled error:', err);
+    logger.error('Unhandled request error.');
     res.status(500).json({ success: false, error: 'Internal server error' });
 });
 
@@ -282,7 +279,7 @@ async function bootstrap(): Promise<void> {
             logger.info(`Server running on port ${PORT}`);
         });
     } catch (error) {
-        logger.error('Startup failed. Exiting before accepting traffic.', error);
+        logger.error('Startup failed. Exiting before accepting traffic.');
         await stopWebhookQueueWorker().catch(() => undefined);
         await stopNotificationQueueWorker().catch(() => undefined);
         await disconnectPrisma().catch(() => undefined);

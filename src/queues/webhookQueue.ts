@@ -256,7 +256,7 @@ async function processWebhookDelivery(job: Job<WebhookDeliveryJobData>): Promise
     }
 
     logger.info(
-      `Webhook delivered to ${delivery.webhook.url} [delivery=${deliveryId} attempt=${attemptNumber}] status=${response.status}`,
+      `Webhook delivered [delivery=${deliveryId} attempt=${attemptNumber}] status=${response.status}`,
     );
   } catch (error: unknown) {
     const statusCode = axios.isAxiosError(error) ? (error.response?.status ?? null) : null;
@@ -285,7 +285,7 @@ async function processWebhookDelivery(job: Job<WebhookDeliveryJobData>): Promise
       });
 
       logger.warn(
-        `Webhook delivery failed and was requeued [delivery=${deliveryId} attempt=${attemptNumber}] ${message}`,
+        `Webhook delivery failed and was requeued [delivery=${deliveryId} attempt=${attemptNumber}]`,
       );
       return;
     }
@@ -304,7 +304,7 @@ async function processWebhookDelivery(job: Job<WebhookDeliveryJobData>): Promise
     });
 
     logger.error(
-      `Webhook delivery dead-lettered [delivery=${deliveryId} attempt=${attemptNumber}] ${message}`,
+      `Webhook delivery dead-lettered [delivery=${deliveryId} attempt=${attemptNumber}]`,
     );
 
     await emitWorkspaceEvent(delivery.webhook.workspaceId, 'webhook.dead_letter', {
@@ -423,7 +423,7 @@ export async function reconcileWebhookDeliveries(): Promise<number> {
         const removed = await existingJob.remove().then(
           () => true,
           (error) => {
-            logger.warn(`Could not remove stale webhook job ${existingJob.id}: ${String(error)}`);
+            logger.warn(`Could not remove stale webhook job ${existingJob.id}.`);
             return false;
           },
         );
@@ -462,7 +462,7 @@ function startWebhookReconciliation(): void {
 
   reconciliationTimer = setInterval(() => {
     void reconcileWebhookDeliveries().catch((error) => {
-      logger.error('Webhook delivery reconciliation failed:', error);
+      logger.error('Webhook delivery reconciliation failed.');
     });
   }, RECONCILIATION_INTERVAL_MS);
   reconciliationTimer.unref();
@@ -529,9 +529,9 @@ export async function startWebhookQueueWorker(): Promise<void> {
       },
     );
 
-    deliveryWorker.on('error', (error) => {
+    deliveryWorker.on('error', () => {
       workerConnected = false;
-      logger.error('Webhook queue worker error:', error);
+      logger.error('Webhook queue worker error.');
     });
 
     deliveryWorker.on('ready', () => {
@@ -543,8 +543,8 @@ export async function startWebhookQueueWorker(): Promise<void> {
       workerConnected = false;
     });
 
-    deliveryWorker.on('failed', (job, error) => {
-      logger.error(`Webhook queue worker job failed unexpectedly [job=${job?.id ?? 'unknown'}]:`, error);
+    deliveryWorker.on('failed', (job) => {
+      logger.error(`Webhook queue worker job failed unexpectedly [job=${job?.id ?? 'unknown'}].`);
     });
 
     await Promise.all([

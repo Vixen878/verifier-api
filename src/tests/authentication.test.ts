@@ -35,6 +35,9 @@ const prisma = {
   planPricingConfig: {
     findUnique: async () => null,
   },
+  usageLog: {
+    create: async () => undefined,
+  },
 };
 const previousPrisma = global.prisma;
 global.prisma = prisma as unknown as typeof global.prisma;
@@ -62,8 +65,10 @@ async function startAuthApp(t: TestContext, admin: string | undefined, dashboard
   });
   const { apiKeyAuth } = require(authModule) as typeof import('../middleware/apiKeyAuth');
   const { default: adminRouter } = require(adminModule) as typeof import('../routes/adminRoute');
+  const { requestLogger } = await import('../middleware/requestLogger');
 
   const app = express();
+  app.use(requestLogger);
   app.use('/admin', adminRouter);
   app.use(apiKeyAuth as RequestHandler);
   // Return the auth decision without making a verification or charging credits.

@@ -154,7 +154,6 @@ export const apiKeyAuth = async (req: Request, res: Response, next: NextFunction
   // ── Standard API key auth ──────────────────────────────────────────────────
   const apiKey = req.headers['x-api-key'] || (req.query.apiKey as string);
   if (!apiKey) {
-    logger.warn(`API request without API key: ${req.method} ${req.path}`);
     return res.status(401).json({ success: false, error: 'API key is required' });
   }
 

@@ -1,8 +1,35 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { randomUUID } from 'node:crypto';
+import { isIP } from 'node:net';
 import { Request, Response, NextFunction } from 'express';
-import logger from '../utils/logger';
+import logger, { logRequestEvent, runWithRequestLogContext } from '../utils/logger';
 import { prisma } from '../utils/prisma';
 import { getWorkspaceContext } from '../utils/workspaceContext';
 import { getRequestIp } from '../utils/requestIp';
+
+const loggedRouteMounts = new Set([
+  '/admin', '/health', '/notifications', '/orders', '/payment-links',
+  '/payouts', '/products', '/ready', '/verify', '/verify-abyssinia', '/verify-batch',
+  '/verify-cbe', '/verify-cbebirr', '/verify-dashen', '/verify-image', '/verify-mpesa',
+  '/verify-telebirr', '/webhooks',
+]);
+
+function requestGroup(path: string): string {
+  if (path === '/') return '/';
+  const mount = '/' + path.split('/', 2)[1]?.toLowerCase();
+  if (mount === '/internal') {
+    return /^\/internal\/status(?:\/|$)/i.test(path) ? '/internal/status' : '(unmatched)';
+  }
+  return loggedRouteMounts.has(mount) ? mount : '(unmatched)';
+}
+
+function resolvedRequestEndpoint(req: Request, group: string): string {
+  const route = req.route?.path;
+  if (req.baseUrl.toLowerCase() === group && typeof route === 'string' && route !== '/') {
+    return group + route;
+  }
+  return group;
+}
 
 // In-memory cache for quick stats access
 const statsCache = {
@@ -66,45 +93,33 @@ export const initializeStatsCache = async () => {
 };
 
 export const requestLogger = (req: Request, res: Response, next: NextFunction) => {
-  const start = Date.now();
-  const requestId = Math.random().toString(36).substring(2, 15);
-  const requestIp = getRequestIp(req);
+  runWithRequestLogContext(randomUUID(), () => trackRequest(req, res, next));
+};
 
-  // Log request details
-  logger.info(`[${requestId}] Incoming ${req.method} request to ${req.originalUrl}`, {
-    method: req.method,
-    url: req.originalUrl,
-    ip: requestIp,
-    userAgent: req.get('user-agent'),
-    body: req.method === 'POST' ? JSON.stringify(req.body) : undefined,
-    query: Object.keys(req.query).length ? req.query : undefined,
-    apiKeyWorkspaceId: (req as any).apiKeyData ? ((req as any).apiKeyData.workspaceId ?? (req as any).apiKeyData.workspace?.id ?? 'unknown') : 'none'
-  });
+function trackRequest(req: Request, res: Response, next: NextFunction): void {
+  const start = Date.now();
+  const forwardedIp = getRequestIp(req);
+  const requestIp = isIP(forwardedIp) ? forwardedIp : req.socket.remoteAddress ?? 'unknown';
+  const group = requestGroup(req.path);
+  logRequestEvent('started', req.method, group);
 
   // Update in-memory cache for quick access
   statsCache.totalRequests++;
-
-  // Track by endpoint
-  const endpoint = `${req.method} ${req.originalUrl.split('?')[0]}`;
-  if (!statsCache.endpointStats.has(endpoint)) {
-    statsCache.endpointStats.set(endpoint, {
-      count: 0,
-      successCount: 0,
-      failureCount: 0,
-      avgResponseTime: 0
-    });
-  }
-  const endpointStat = statsCache.endpointStats.get(endpoint)!;
-  endpointStat.count++;
 
   // Track by IP address
   const ipCount = statsCache.ipStats.get(requestIp) || 0;
   statsCache.ipStats.set(requestIp, ipCount + 1);
 
   // Use the 'finish' event to capture response completion
-  res.on('finish', async () => {
+  res.on('finish', AsyncLocalStorage.bind(async () => {
     const responseTime = Date.now() - start;
+    const path = resolvedRequestEndpoint(req, group);
+    const endpoint = `${req.method} ${path}`;
+    if (!statsCache.endpointStats.has(endpoint)) {
+      statsCache.endpointStats.set(endpoint, { count: 0, successCount: 0, failureCount: 0, avgResponseTime: 0 });
+    }
     const endpointStat = statsCache.endpointStats.get(endpoint)!;
+    endpointStat.count++;
 
     if (res.statusCode < 400) {
       endpointStat.successCount++;
@@ -118,24 +133,12 @@ export const requestLogger = (req: Request, res: Response, next: NextFunction) =
     // Get auth context for logging
     const context = getWorkspaceContext(req);
     const source = context?.source ?? ((req as any).publicVerify ? 'public' : 'unknown');
-    const workspaceId = context?.workspace.id || 'none';
-    
-    // Get a safe representation of the key for logging (prefix or legacy substring)
-    const keyDetails = (req as any).apiKeyData;
-    const safeKeyLog = keyDetails ? (keyDetails.prefix || (keyDetails.key ? keyDetails.key.substring(0, 8) : 'unknown')) : 'none';
-
-    logger.info(`[${requestId}] Response sent in ${responseTime}ms with status ${res.statusCode}`, {
+    logRequestEvent('finished', req.method, path, {
       statusCode: res.statusCode,
       responseTime,
-      contentLength: res.get('Content-Length') || 'unknown',
-      apiKey: safeKeyLog,
       source,
-      workspaceId
+      workspaceId: context?.workspace.id,
     });
-
-    if (res.statusCode >= 400) {
-      logger.warn(`[${requestId}] Error occurred with status ${res.statusCode}`);
-    }
 
     // Store usage log in database only for API key auth (not dashboard auth)
     // Dashboard requests are internal management calls, not customer-facing API consumption
@@ -155,10 +158,10 @@ export const requestLogger = (req: Request, res: Response, next: NextFunction) =
     } catch (error) {
       logger.error('Error logging API usage:', error);
     }
-  });
+  }));
 
   next();
-};
+}
 
 // Get usage statistics with cache fallback
 export const getUsageStats = async () => {

@@ -390,7 +390,7 @@ async function processNotificationDelivery(job: Job<NotificationDeliveryJobData>
       });
 
       logger.warn(
-        `Notification delivery failed and was requeued [delivery=${deliveryId} attempt=${attemptNumber}] ${message}`,
+        `Notification delivery failed and was requeued [delivery=${deliveryId} attempt=${attemptNumber}]`,
       );
       return;
     }
@@ -407,7 +407,7 @@ async function processNotificationDelivery(job: Job<NotificationDeliveryJobData>
     });
 
     logger.error(
-      `Notification delivery dead-lettered [delivery=${deliveryId} attempt=${attemptNumber}] ${message}`,
+      `Notification delivery dead-lettered [delivery=${deliveryId} attempt=${attemptNumber}]`,
     );
   }
 }
@@ -492,7 +492,7 @@ export async function reconcileNotificationDeliveries(): Promise<number> {
         const removed = await existingJob.remove().then(
           () => true,
           (error) => {
-            logger.warn(`Could not remove stale notification job ${existingJob.id}: ${String(error)}`);
+            logger.warn(`Could not remove stale notification job ${existingJob.id}.`);
             return false;
           },
         );
@@ -531,7 +531,7 @@ function startNotificationReconciliation(): void {
 
   reconciliationTimer = setInterval(() => {
     void reconcileNotificationDeliveries().catch((error) => {
-      logger.error('Notification delivery reconciliation failed:', error);
+      logger.error('Notification delivery reconciliation failed.');
     });
   }, RECONCILIATION_INTERVAL_MS);
   reconciliationTimer.unref();
@@ -554,9 +554,9 @@ export async function startNotificationQueueWorker(): Promise<void> {
       },
     );
 
-    notificationWorker.on('error', (error) => {
+    notificationWorker.on('error', () => {
       workerConnected = false;
-      logger.error('Notification queue worker error:', error);
+      logger.error('Notification queue worker error.');
     });
 
     notificationWorker.on('ready', () => {
@@ -568,8 +568,8 @@ export async function startNotificationQueueWorker(): Promise<void> {
       workerConnected = false;
     });
 
-    notificationWorker.on('failed', (job, error) => {
-      logger.error(`Notification queue worker job failed unexpectedly [job=${job?.id ?? 'unknown'}]:`, error);
+    notificationWorker.on('failed', (job) => {
+      logger.error(`Notification queue worker job failed unexpectedly [job=${job?.id ?? 'unknown'}].`);
     });
 
     await Promise.all([

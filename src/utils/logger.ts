@@ -1,18 +1,56 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createLogger, format, transports, Logger } from 'winston';
 import 'winston-daily-rotate-file';
 import { shouldSuppressSensitiveLogs } from './sensitiveLogContext';
 
 const { combine, timestamp, printf, errors, colorize } = format;
 
-const redactSensitiveStatusProbeLogs = format((info) => {
-    if (!shouldSuppressSensitiveLogs()) return info;
-    for (const key of Object.keys(info)) {
-        if (!['level', 'timestamp', 'service'].includes(key)) delete info[key];
+const requestLogContext = new AsyncLocalStorage<string>();
+const allowedRequestEvent = Symbol('allowedRequestEvent');
+const levelKey = Symbol.for('level');
+
+const protectSensitiveLogs = format((info) => {
+    const entry = { level: info.level, [levelKey]: info[levelKey], service: 'verifier-api' };
+    if (shouldSuppressSensitiveLogs()) {
+        return { ...entry, message: 'Status provider probe activity redacted.', statusProbe: true };
     }
-    info.message = 'Status provider probe activity redacted.';
-    info.statusProbe = true;
-    return info;
+    const requestId = requestLogContext.getStore();
+    if (!requestId || info[allowedRequestEvent] === true) return info;
+
+    // Request diagnostics can contain arbitrary text, upstream data or nested
+    // errors. Only the explicitly constructed request events may carry details.
+    if (info.level !== 'warn' && info.level !== 'error') return false;
+    return { ...entry, requestId, message: 'Request diagnostic details omitted.' };
 });
+
+export function runWithRequestLogContext<T>(requestId: string, operation: () => T): T {
+    return requestLogContext.run(requestId, operation);
+}
+
+export function logRequestEvent(
+    event: 'started' | 'finished',
+    method: string,
+    endpoint: string,
+    result?: {
+        statusCode: number;
+        responseTime: number;
+        source: 'api_key' | 'dashboard' | 'public' | 'unknown';
+        workspaceId: string | undefined;
+    },
+): void {
+    logger.log({
+        [allowedRequestEvent]: true,
+        level: result && result.statusCode >= 400 ? 'warn' : 'info',
+        message: event === 'started' ? 'Request started' : 'Request finished',
+        requestId: requestLogContext.getStore(),
+        method,
+        endpoint,
+        statusCode: result?.statusCode,
+        responseTime: result?.responseTime,
+        source: result?.source,
+        workspaceId: result?.workspaceId,
+    });
+}
 
 // 🎨 Fancy Console Format with Emojis and Timestamp
 const emojiFormat = printf(info => {
@@ -61,8 +99,6 @@ const errorRotateFile = new transports.DailyRotateFile({
     maxSize: '5m',
     maxFiles: '14d',
     format: combine(
-        errors({ stack: true }),
-        redactSensitiveStatusProbeLogs(),
         timestamp({ format: 'YYYY-MM-DD HH:mm:ss' }),
         fileFormat
     )
@@ -84,6 +120,7 @@ const combinedRotateFile = new transports.DailyRotateFile({
 const logger = createLogger({
     level: process.env.LOG_LEVEL || (process.env.NODE_ENV === 'production' ? 'info' : 'debug'),
     format: combine(
+        protectSensitiveLogs(),
         errors({ stack: true }),
         timestamp({ format: 'YYYY-MM-DD HH:mm:ss' }),
         fileFormat
