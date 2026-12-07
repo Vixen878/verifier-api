@@ -4,6 +4,15 @@ All notable changes to this project will be documented in this file.
 
 ---
 
+## [3.0.5] - 2026-12-07
+
+### 🛡️ Security
+
+- Use timing-safe comparisons for administrator and dashboard credentials. Administrative access requires a configured secret.
+- Limit request logs to operational metadata such as the endpoint, status and response time.
+
+---
+
 ## [3.0.4] - 2026-12-03
 
 ### 🐛 Fixed & improved

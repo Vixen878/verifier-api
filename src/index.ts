@@ -215,9 +215,13 @@ app.get('/ready', async (req: Request, res: Response) => {
 
 // Root endpoint
 app.get('/', (req: Request, res: Response) => {
+    const deployedCommit = process.env.SOURCE_COMMIT;
+    if (deployedCommit && /^[a-f0-9]{40}$/i.test(deployedCommit)) {
+        res.setHeader('X-Veritas-Commit', deployedCommit);
+    }
     res.json({
         name: 'Payment Verification API',
-        version: '3.0.4',
+        version: '3.0.5',
         endpoints: [
             '/verify-cbe',
             '/verify-telebirr',
