@@ -1,6 +1,7 @@
 import { Request, Response, NextFunction } from 'express';
 import crypto from 'crypto';
 import logger from '../utils/logger';
+import { safeEqual } from '../utils/safeEqual';
 import { prisma } from '../utils/prisma';
 import { AppError, ErrorType, sendErrorResponse } from '../utils/errorHandler';
 import {
@@ -93,7 +94,7 @@ export const apiKeyAuth = async (req: Request, res: Response, next: NextFunction
   // The Next.js UI server authenticates as itself, scoped to a workspace.
   const dashboardKeyHeader = req.headers['x-dashboard-key'] as string | undefined;
   const workspaceIdHeader = req.headers['x-workspace-id'] as string | undefined;
-  if (DASHBOARD_SECRET && dashboardKeyHeader === DASHBOARD_SECRET && workspaceIdHeader) {
+  if (DASHBOARD_SECRET && safeEqual(dashboardKeyHeader, DASHBOARD_SECRET) && workspaceIdHeader) {
     try {
       const workspace = await prisma.workspace.findUnique({
         where: { id: workspaceIdHeader },
@@ -122,7 +123,7 @@ export const apiKeyAuth = async (req: Request, res: Response, next: NextFunction
   // The Next.js server can forward public homepage verifications without
   // attributing them to any workspace or API key.
   const publicVerifyHeader = req.headers['x-public-verify-key'] as string | undefined;
-  if (DASHBOARD_SECRET && publicVerifyHeader === DASHBOARD_SECRET && PUBLIC_VERIFY_PATHS.has(req.path)) {
+  if (DASHBOARD_SECRET && safeEqual(publicVerifyHeader, DASHBOARD_SECRET) && PUBLIC_VERIFY_PATHS.has(req.path)) {
     (req as any).publicVerify = true;
     (req as any).apiKeyData = null;
     return next();
@@ -133,7 +134,7 @@ export const apiKeyAuth = async (req: Request, res: Response, next: NextFunction
   // behalf of a user without their raw key (new-format keys store only a hash).
   const adminKeyHeader = req.headers['x-admin-key'] as string | undefined;
   const keyIdOverride  = req.headers['x-api-key-id'] as string | undefined;
-  if (ADMIN_SECRET && adminKeyHeader === ADMIN_SECRET && keyIdOverride) {
+  if (ADMIN_SECRET && safeEqual(adminKeyHeader, ADMIN_SECRET) && keyIdOverride) {
     try {
       const keyData = await prisma.apiKey.findUnique({
         where: { id: keyIdOverride, isActive: true },

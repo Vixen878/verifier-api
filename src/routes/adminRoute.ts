@@ -9,6 +9,7 @@ import { verifyCBEBirr } from '../services/verifyCBEBirr';
 import { verifyDashen } from '../services/verifyDashen';
 import { verifyAbyssinia } from '../services/verifyAbyssinia';
 import { verifyMpesa } from '../services/verifyMpesa';
+import { safeEqual } from '../utils/safeEqual';
 import { accountMatches, extractPaymentDetails } from '../utils/paymentMatch';
 import { prisma } from '../utils/prisma';
 import logger from '../utils/logger';
@@ -27,7 +28,7 @@ const ADMIN_SECRET = process.env.ADMIN_SECRET || 'change-this-secret-key';
 const checkAdminAuth = (req: Request, res: Response, next: NextFunction) => {
     const adminKey = req.headers['x-admin-key'] || req.query.adminKey;
 
-    if (adminKey !== ADMIN_SECRET) {
+    if (!safeEqual(adminKey, ADMIN_SECRET)) {
         return res.status(403).json({ success: false, error: 'Unauthorized admin access' });
     }
 
