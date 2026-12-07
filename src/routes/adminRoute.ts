@@ -21,14 +21,13 @@ import {
 
 const router = Router();
 
-// Admin secret key for authentication (use environment variable in production)
-const ADMIN_SECRET = process.env.ADMIN_SECRET || 'change-this-secret-key';
+const ADMIN_SECRET = process.env.ADMIN_SECRET;
 
 // Middleware to check admin authentication
 const checkAdminAuth = (req: Request, res: Response, next: NextFunction) => {
     const adminKey = req.headers['x-admin-key'] || req.query.adminKey;
 
-    if (!safeEqual(adminKey, ADMIN_SECRET)) {
+    if (!ADMIN_SECRET || !safeEqual(adminKey, ADMIN_SECRET)) {
         return res.status(403).json({ success: false, error: 'Unauthorized admin access' });
     }
 
